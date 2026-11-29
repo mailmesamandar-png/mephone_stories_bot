@@ -45,16 +45,19 @@ def render(data, row, username):
     def label(x,y,s,size,fill='white'):
         f=ImageFont.truetype(FONT,size)
         d.text((x,y),s,font=f,fill=fill,stroke_width=2,stroke_fill='#151515')
-    # Lower-left safe area, no opaque box over the device.
-    label(24,865,f"Narxi: {row['cash']}$",40,'#FFDD76')
-    label(24,922,'Oylik to‘lovlar:',25)
+    # Move both overlays down by 75% of the original bottom gap.
+    last_bottom=d.textbbox((24,958+3*37),f"12 oy — {row['m12']}$",font=ImageFont.truetype(FONT,28),stroke_width=2)[3]
+    link_bottom=d.textbbox((0,1066),'Bog‘lanish ↗',font=ImageFont.truetype(FONT,26),stroke_width=2)[3]
+    shift=round(0.75*(H-max(last_bottom,link_bottom)))
+    label(24,865+shift,f"Narxi: {row['cash']}$",40,'#FFDD76')
+    label(24,922+shift,'Oylik to‘lovlar:',25)
     for i,n in enumerate((3,6,9,12)):
-        label(24,958+i*37,f"{n} oy — {row['m'+str(n)]}$",28)
+        label(24,958+i*37+shift,f"{n} oy — {row['m'+str(n)]}$",28)
     # Transparent text with a native clickable area, positioned away from center.
     link='Bog‘lanish ↗'
     font=ImageFont.truetype(FONT,26)
     bbox=d.textbbox((0,0),link,font=font,stroke_width=2)
-    tw=bbox[2]-bbox[0]; x=W-tw-26; y=1066
+    tw=bbox[2]-bbox[0]; x=W-tw-26; y=1066+shift
     label(x,y,link,26)
     area={'position':{'x_percentage':(x+tw/2)/W*100,'y_percentage':(y+17)/H*100,'width_percentage':(tw+24)/W*100,'height_percentage':50/H*100,'rotation_angle':0,'corner_radius_percentage':0},'type':{'type':'link','url':'https://t.me/'+username}}
     with tempfile.TemporaryDirectory() as tmp:
