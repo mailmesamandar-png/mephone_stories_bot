@@ -1,0 +1,184 @@
+"""Independent Telegram Stories worker. No channel posting or account login credentials."""
+import os, json, time, sqlite3, logging, io
+from pathlib import Path
+import requests
+from PIL import Image, ImageOps
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+LOG = logging.getLogger('mephone-stories')
+TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
+OPERATORS = {int(x.strip()) for x in os.getenv('ALLOWED_USER_IDS', '').split(',') if x.strip()}
+OWNERS = {int(x.strip()) for x in os.getenv('STORY_ACCOUNT_IDS', '').split(',') if x.strip()}
+PERIOD = int(os.getenv('STORY_ACTIVE_PERIOD', '86400'))
+INTERVAL = max(0, int(os.getenv('STORY_INTERVAL_SECONDS', '0')))
+PATH = os.getenv('DATABASE_PATH', '/data/stories.sqlite3')
+DB = None
+START = 'Story joylashni boshlash'
+STATUS = 'Storylar navbati'
+STOP = 'Barcha jarayonlarni to‘xtatish'
+KEYBOARD = {'keyboard': [[{'text': START}], [{'text': STATUS}], [{'text': STOP}]], 'resize_keyboard': True, 'is_persistent': True}
+
+class ApiError(Exception):
+    def __init__(self, code, retry_after=0):
+        self.code, self.retry_after = code, retry_after
+        super().__init__(f'Telegram API error {code}')
+
+def api(method, data=None, files=None):
+    url = f'https://api.telegram.org/bot{TOKEN}/{method}'
+    if files:
+        response = requests.post(url, data=data or {}, files=files, timeout=(10, 60))
+    else:
+        response = requests.post(url, json=data or {}, timeout=(10, 40))
+    try: result = response.json()
+    except ValueError: raise ApiError(response.status_code) from None
+    if not result.get('ok'):
+        raise ApiError(result.get('error_code', response.status_code), result.get('parameters', {}).get('retry_after', 0))
+    return result['result']
+
+def notify(uid, message, keyboard=False):
+    data = {'chat_id': uid, 'text': message}
+    if keyboard: data['reply_markup'] = KEYBOARD
+    try: api('sendMessage', data)
+    except Exception as exc: LOG.warning('Notification error: %s', type(exc).__name__)
+
+def init_db(path):
+    global DB
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    DB = sqlite3.connect(path)
+    DB.row_factory = sqlite3.Row
+    DB.execute('PRAGMA journal_mode=WAL')
+    DB.executescript('''
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, val TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS accounts(owner INTEGER PRIMARY KEY, connection TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, stories INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY, uploader INTEGER NOT NULL, message INTEGER NOT NULL, file TEXT NOT NULL, UNIQUE(uploader,message));
+    CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, photo INTEGER NOT NULL, owner INTEGER NOT NULL, connection TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', due REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, story_id INTEGER, reason TEXT, UNIQUE(photo,owner));
+    CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state,due,id);
+    ''')
+    with DB:
+        DB.execute("UPDATE jobs SET state='uncertain',reason='Interrupted during upload; not retried' WHERE state='sending'")
+
+def register_connection(connection):
+    owner = int(connection['user']['id'])
+    if owner not in OWNERS: return
+    cid = connection['id']
+    enabled = int(bool(connection.get('is_enabled')))
+    stories = int(bool((connection.get('rights') or {}).get('can_manage_stories')))
+    old = DB.execute('SELECT connection FROM accounts WHERE owner=?',(owner,)).fetchone()
+    if old and old['connection'] != cid and not enabled: return
+    with DB:
+        DB.execute('INSERT INTO accounts VALUES (?,?,?,?) ON CONFLICT(owner) DO UPDATE SET connection=excluded.connection,enabled=excluded.enabled,stories=excluded.stories',(owner,cid,enabled,stories))
+        if not enabled or not stories:
+            DB.execute("UPDATE jobs SET state='cancelled',reason='Account disconnected or permission revoked' WHERE owner=? AND state='pending'",(owner,))
+        else:
+            DB.execute("UPDATE jobs SET state='cancelled',reason='Connection replaced' WHERE owner=? AND connection<>? AND state='pending'",(owner,cid))
+    LOG.info('Account connection updated: enabled=%s story permission=%s',enabled,stories)
+
+def enqueue(uid, message):
+    accounts = [a for a in DB.execute('SELECT owner,connection FROM accounts WHERE enabled=1 AND stories=1 ORDER BY owner') if a['owner'] in OWNERS]
+    if not accounts:
+        notify(uid,'Story joylash uchun ruxsat berilgan akkaunt ulanmagan.'); return 0
+    with DB:
+        cur = DB.execute('INSERT OR IGNORE INTO photos(uploader,message,file) VALUES (?,?,?)',(uid,message['message_id'],message['photo'][-1]['file_id']))
+        if cur.rowcount != 1: return 0
+        DB.executemany('INSERT INTO jobs(photo,owner,connection) VALUES (?,?,?)',[(cur.lastrowid,a['owner'],a['connection']) for a in accounts])
+    return len(accounts)
+
+def prepare_photo(data):
+    with Image.open(io.BytesIO(data)) as src:
+        if src.width * src.height > 40_000_000: raise ValueError('Image too large')
+        image = ImageOps.exif_transpose(src).convert('RGB')
+        image = ImageOps.contain(image, (1080,1920), Image.Resampling.LANCZOS)
+        canvas = Image.new('RGB',(1080,1920),(0,0,0))
+        canvas.paste(image,((1080-image.width)//2,(1920-image.height)//2))
+        output = io.BytesIO(); canvas.save(output,format='JPEG',quality=92,optimize=True)
+        result = output.getvalue()
+        if len(result)>10_000_000: raise ValueError('Story exceeds size limit')
+        return result
+
+def download(file_id):
+    f = api('getFile',{'file_id':file_id})
+    if f.get('file_size',0)>20_000_000: raise ValueError('File too large')
+    r = requests.get(f'https://api.telegram.org/file/bot{TOKEN}/{f["file_path"]}',timeout=(10,30),stream=True)
+    r.raise_for_status()
+    data=bytearray()
+    with r:
+        for chunk in r.iter_content(65536):
+            data.extend(chunk)
+            if len(data)>20_000_000: raise ValueError('File too large')
+    return prepare_photo(bytes(data))
+
+def set_state(job, state, reason=None, story_id=None):
+    with DB: DB.execute('UPDATE jobs SET state=?,reason=?,story_id=? WHERE id=?',(state,reason,story_id,job))
+
+def process_one():
+    job = DB.execute("SELECT j.*,p.file FROM jobs j JOIN photos p ON p.id=j.photo WHERE j.state='pending' AND j.due<=? ORDER BY j.id LIMIT 1",(time.time(),)).fetchone()
+    if not job: return False
+    ident=job['id']; owner=job['owner']
+    account=DB.execute('SELECT * FROM accounts WHERE owner=?',(owner,)).fetchone()
+    if owner not in OWNERS or not account or not account['enabled'] or not account['stories'] or account['connection']!=job['connection']:
+        set_state(ident,'cancelled','Account permission missing'); return True
+    try:
+        live=api('getBusinessConnection',{'business_connection_id':job['connection']})
+        if int(live['user']['id'])!=owner or not live.get('is_enabled') or not (live.get('rights') or {}).get('can_manage_stories'):
+            set_state(ident,'cancelled','Account permission revoked'); return True
+        image=download(job['file'])
+    except ApiError as e:
+        if e.code==429 and job['attempts']<4:
+            with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+max(1,e.retry_after),ident))
+        else: set_state(ident,'failed',f'Preparation API error {e.code}')
+        return True
+    except Exception as e:
+        set_state(ident,'failed',f'Photo preparation: {type(e).__name__}'); return True
+    with DB:
+        DB.execute("UPDATE jobs SET state='sending',attempts=attempts+1 WHERE id=? AND state='pending'",(ident,))
+    try:
+        story=api('postStory',{'business_connection_id':job['connection'],'active_period':str(PERIOD),'content':json.dumps({'type':'photo','photo':'attach://story_photo'})},files={'story_photo':('story.jpg',image,'image/jpeg')})
+        set_state(ident,'published',story_id=story['id'])
+        if INTERVAL:
+            with DB: DB.execute("UPDATE jobs SET due=MAX(due,?) WHERE owner=? AND state='pending'",(time.time()+INTERVAL,owner))
+    except ApiError as e:
+        if e.code==429 and job['attempts']<4:
+            with DB: DB.execute("UPDATE jobs SET state='pending',due=? WHERE id=?",(time.time()+max(1,e.retry_after),ident))
+        else: set_state(ident,'uncertain' if e.code>=500 else 'failed',f'Publication API error {e.code}')
+    except Exception as e: set_state(ident,'uncertain',f'Upload outcome unknown: {type(e).__name__}')
+    return True
+
+def handle(update):
+    if 'business_connection' in update:
+        register_connection(update['business_connection']); return
+    m=update.get('message') or {}; uid=(m.get('from') or {}).get('id')
+    if not uid or (m.get('chat') or {}).get('type')!='private': return
+    text=m.get('text','').strip()
+    if text=='/id': notify(uid,f'Telegram ID: {uid}'); return
+    if uid not in OPERATORS:
+        if text=='/start': notify(uid,f'Telegram ID: {uid}. Akkauntni ulash uchun administratorga murojaat qiling.')
+        return
+    if text in ('/start',START): notify(uid,'Bir yoki bir nechta telefon rasmini yuboring. Storylar ulangan ruxsatli akkauntlarga avtomatik joylanadi.',True)
+    elif text in ('/status',STATUS):
+        count=sum(1 for a in DB.execute('SELECT owner FROM accounts WHERE enabled=1 AND stories=1') if a['owner'] in OWNERS)
+        states={r['state']:r['n'] for r in DB.execute('SELECT state,COUNT(*) n FROM jobs GROUP BY state')}
+        notify(uid,f"Ulangan akkauntlar: {count}/{len(OWNERS)}\nNavbatda: {states.get('pending',0)}\nJoylangan (jami): {states.get('published',0)}\nXato: {states.get('failed',0)}\nTasdiqlanmagan: {states.get('uncertain',0)}\nBekor qilingan: {states.get('cancelled',0)}",True)
+    elif text in ('/stopall',STOP):
+        with DB: n=DB.execute("UPDATE jobs SET state='cancelled',reason='Operator stop' WHERE state='pending'").rowcount
+        notify(uid,f'{n} ta navbatdagi story bekor qilindi. Joylangan storylar saqlandi.',True)
+    elif m.get('photo'): enqueue(uid,m)
+
+def main():
+    if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
+    if PERIOD not in (21600,43200,86400,172800): raise SystemExit('Invalid STORY_ACTIVE_PERIOD')
+    init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
+    row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
+    LOG.info('Stories worker started; operators=%d target owners=%d',len(OPERATORS),len(OWNERS))
+    busy=False
+    while True:
+        try:
+            updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection']})
+            for u in updates:
+                handle(u); offset=u['update_id']+1
+                with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
+            if len(updates)==100: busy=True; continue
+            busy=process_one()
+        except Exception as exc:
+            LOG.warning('Worker error: %s',type(exc).__name__); time.sleep(5)
+
+if __name__=='__main__': main()
