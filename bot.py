@@ -167,7 +167,6 @@ def process_one():
     return True
 
 def channel_prices(caption):
-    # Prices are copied from the successful Poster publication, not guessed by AI.
     if not re.search(r'^\s*i\s*phone\s+\d+',caption,re.I): return None
     if not re.search(r'Xotira\s*:',caption,re.I): return None
     def amount(pattern):
@@ -175,7 +174,29 @@ def channel_prices(caption):
         if len(found)!=1: raise ValueError('Missing or ambiguous channel price')
         return int(re.sub(r'\s+','',found[0]))
     try:
-        row={'cash':amount(r'Narxi\s*:\s*([\d ]+)\s*\    if 'business_connection' in update:
+        row={'cash':amount(r'Narxi\s*:\s*([\d ]+)\s*[$]')}
+        for n in (3,6,9,12):
+            row['m'+str(n)]=amount(r'(?<!\d)'+str(n)+r'\s*oy\s*[-–—]\s*([\d ]+)\s*[$]')
+        return row if all(v>0 for v in row.values()) else None
+    except ValueError: return None
+
+def handle(update):
+    if 'my_chat_member' in update:
+        item=update['my_chat_member']
+        if item.get('chat',{}).get('id')==SOURCE_CHANNEL:
+            LOG.info('Source channel membership updated: %s',item.get('new_chat_member',{}).get('status'))
+        return
+    if 'channel_post' in update:
+        post=update['channel_post']; chat=post.get('chat') or {}
+        if not SOURCE_CHANNEL or chat.get('id')!=SOURCE_CHANNEL or not post.get('photo'): return
+        row=channel_prices(post.get('caption') or '')
+        if row is None:
+            LOG.info('Ignored channel post %s: no complete product pricing',post.get('message_id')); return
+        LOG.info('Official channel product detected: message=%s',post['message_id'])
+        count=enqueue(SOURCE_CHANNEL,post,row)
+        LOG.info('Channel post %s: %s story jobs queued',post['message_id'],count)
+        return
+    if 'business_connection' in update:
         register_connection(update['business_connection']); return
     m=update.get('message') or {}; uid=(m.get('from') or {}).get('id')
     if not uid or (m.get('chat') or {}).get('type')!='private': return
@@ -184,7 +205,8 @@ def channel_prices(caption):
     if uid not in OPERATORS:
         if text=='/start': notify(uid,f'Telegram ID: {uid}. Akkauntni ulash uchun administratorga murojaat qiling.')
         return
-    if text in ('/start',START): notify(uid,'Rasmlarni MePhone Poster botiga yuboring. Rasmiy kanalda yangi mahsulot posti chiqishi bilan storylar avtomatik joylanadi.' if SOURCE_CHANNEL else 'Bir yoki bir nechta telefon rasmini yuboring. Storylar ulangan ruxsatli akkauntlarga avtomatik joylanadi.',True)
+    if text in ('/start',START):
+        notify(uid,'Rasmlarni MePhone Poster botiga yuboring. Rasmiy kanalda yangi mahsulot posti chiqishi bilan storylar avtomatik joylanadi.' if SOURCE_CHANNEL else 'Bir yoki bir nechta telefon rasmini yuboring. Storylar ulangan ruxsatli akkauntlarga avtomatik joylanadi.',True)
     elif text in ('/status',STATUS):
         count=sum(1 for a in DB.execute('SELECT owner FROM accounts WHERE enabled=1 AND stories=1') if a['owner'] in OWNERS)
         states={r['state']:r['n'] for r in DB.execute('SELECT state,COUNT(*) n FROM jobs GROUP BY state')}
@@ -206,114 +228,16 @@ def main():
     init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
     row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
     LOG.info('Stories V3 worker started; operators=%d target owners=%d; channel trigger=%s',len(OPERATORS),len(OWNERS),bool(SOURCE_CHANNEL))
-    if not SOURCE_CHANNEL and not os.getenv('OPENAI_API_KEY'): LOG.warning('Direct photo recognition requires OPENAI_API_KEY')
+    if SOURCE_CHANNEL:
+        try:
+            me=api('getMe')
+            membership=api('getChatMember',{'chat_id':SOURCE_CHANNEL,'user_id':me['id']})
+            LOG.info('Source channel membership: %s',membership.get('status'))
+        except Exception as exc: LOG.warning('Source channel membership check: %s',type(exc).__name__)
     busy=False
     while True:
         try:
             updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection','channel_post','my_chat_member']})
-            for u in updates:
-                handle(u); offset=u['update_id']+1
-                with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
-            if len(updates)==100: busy=True; continue
-            busy=process_one()
-        except Exception as exc:
-            LOG.warning('Worker error: %s',type(exc).__name__); time.sleep(5)
-
-if __name__=='__main__': main()
-)}
-        for n in (3,6,9,12): row['m'+str(n)]=amount(r'(?<!\d)'+str(n)+r'\s*oy\s*[-–—]\s*([\d ]+)\s*\    if 'business_connection' in update:
-        register_connection(update['business_connection']); return
-    m=update.get('message') or {}; uid=(m.get('from') or {}).get('id')
-    if not uid or (m.get('chat') or {}).get('type')!='private': return
-    text=m.get('text','').strip()
-    if text=='/id': notify(uid,f'Telegram ID: {uid}'); return
-    if uid not in OPERATORS:
-        if text=='/start': notify(uid,f'Telegram ID: {uid}. Akkauntni ulash uchun administratorga murojaat qiling.')
-        return
-    if text in ('/start',START): notify(uid,'Bir yoki bir nechta telefon rasmini yuboring. Storylar ulangan ruxsatli akkauntlarga avtomatik joylanadi.',True)
-    elif text in ('/status',STATUS):
-        count=sum(1 for a in DB.execute('SELECT owner FROM accounts WHERE enabled=1 AND stories=1') if a['owner'] in OWNERS)
-        states={r['state']:r['n'] for r in DB.execute('SELECT state,COUNT(*) n FROM jobs GROUP BY state')}
-        last=DB.execute("SELECT state,reason FROM jobs WHERE state IN ('failed','uncertain','cancelled') AND reason IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
-        if last: notify(uid,f"Oxirgi xato: {last['reason']}")
-        notify(uid,f"Ulangan akkauntlar: {count}/{len(OWNERS)}\nNavbatda: {states.get('pending',0)}\nJoylangan (jami): {states.get('published',0)}\nXato: {states.get('failed',0)}\nTasdiqlanmagan: {states.get('uncertain',0)}\nBekor qilingan: {states.get('cancelled',0)}",True)
-    elif text in ('/stopall',STOP):
-        with DB: n=DB.execute("UPDATE jobs SET state='cancelled',reason='Operator stop' WHERE state='pending'").rowcount
-        notify(uid,f'{n} ta navbatdagi story bekor qilindi. Joylangan storylar saqlandi.',True)
-    elif m.get('photo') or (m.get('document') or {}).get('mime_type','').startswith('image/'):
-        count=enqueue(uid,m)
-        if count: notify(uid,f'Rasm qabul qilindi: {count} ta akkaunt uchun navbatga qo‘shildi.'+(' Narx aniqlash uchun OPENAI_API_KEY sozlanishi kerak.' if not os.getenv('OPENAI_API_KEY') else ''))
-
-def main():
-    if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
-    if PERIOD not in (21600,43200,86400,172800): raise SystemExit('Invalid STORY_ACTIVE_PERIOD')
-    init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
-    row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
-    LOG.info('Stories V2 worker started; operators=%d target owners=%d; vision configured=%s',len(OPERATORS),len(OWNERS),bool(os.getenv('OPENAI_API_KEY')))
-    if not os.getenv('OPENAI_API_KEY'): LOG.warning('Uploads paused until OPENAI_API_KEY is configured')
-    busy=False
-    while True:
-        try:
-            updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection']})
-            for u in updates:
-                handle(u); offset=u['update_id']+1
-                with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
-            if len(updates)==100: busy=True; continue
-            busy=process_one()
-        except Exception as exc:
-            LOG.warning('Worker error: %s',type(exc).__name__); time.sleep(5)
-
-if __name__=='__main__': main()
-)
-        if not all(v>0 for v in row.values()): return None
-        return row
-    except ValueError: return None
-
-def handle(update):
-    if 'channel_post' in update:
-        post=update['channel_post']; chat=post.get('chat') or {}
-        if not SOURCE_CHANNEL or chat.get('id')!=SOURCE_CHANNEL or not post.get('photo'): return
-        row=channel_prices(post.get('caption') or '')
-        if row is None:
-            LOG.info('Ignored channel post %s: no complete product pricing',post.get('message_id')); return
-        LOG.info('Official channel product detected: message=%s',post['message_id'])
-        count=enqueue(SOURCE_CHANNEL,post,row)
-        LOG.info('Channel post %s: %s story jobs queued',post['message_id'],count)
-        return
-    if 'business_connection' in update:
-        register_connection(update['business_connection']); return
-    m=update.get('message') or {}; uid=(m.get('from') or {}).get('id')
-    if not uid or (m.get('chat') or {}).get('type')!='private': return
-    text=m.get('text','').strip()
-    if text=='/id': notify(uid,f'Telegram ID: {uid}'); return
-    if uid not in OPERATORS:
-        if text=='/start': notify(uid,f'Telegram ID: {uid}. Akkauntni ulash uchun administratorga murojaat qiling.')
-        return
-    if text in ('/start',START): notify(uid,'Bir yoki bir nechta telefon rasmini yuboring. Storylar ulangan ruxsatli akkauntlarga avtomatik joylanadi.',True)
-    elif text in ('/status',STATUS):
-        count=sum(1 for a in DB.execute('SELECT owner FROM accounts WHERE enabled=1 AND stories=1') if a['owner'] in OWNERS)
-        states={r['state']:r['n'] for r in DB.execute('SELECT state,COUNT(*) n FROM jobs GROUP BY state')}
-        last=DB.execute("SELECT state,reason FROM jobs WHERE state IN ('failed','uncertain','cancelled') AND reason IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
-        if last: notify(uid,f"Oxirgi xato: {last['reason']}")
-        notify(uid,f"Ulangan akkauntlar: {count}/{len(OWNERS)}\nNavbatda: {states.get('pending',0)}\nJoylangan (jami): {states.get('published',0)}\nXato: {states.get('failed',0)}\nTasdiqlanmagan: {states.get('uncertain',0)}\nBekor qilingan: {states.get('cancelled',0)}",True)
-    elif text in ('/stopall',STOP):
-        with DB: n=DB.execute("UPDATE jobs SET state='cancelled',reason='Operator stop' WHERE state='pending'").rowcount
-        notify(uid,f'{n} ta navbatdagi story bekor qilindi. Joylangan storylar saqlandi.',True)
-    elif m.get('photo') or (m.get('document') or {}).get('mime_type','').startswith('image/'):
-        count=enqueue(uid,m)
-        if count: notify(uid,f'Rasm qabul qilindi: {count} ta akkaunt uchun navbatga qo‘shildi.'+(' Narx aniqlash uchun OPENAI_API_KEY sozlanishi kerak.' if not os.getenv('OPENAI_API_KEY') else ''))
-
-def main():
-    if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
-    if PERIOD not in (21600,43200,86400,172800): raise SystemExit('Invalid STORY_ACTIVE_PERIOD')
-    init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
-    row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
-    LOG.info('Stories V2 worker started; operators=%d target owners=%d; vision configured=%s',len(OPERATORS),len(OWNERS),bool(os.getenv('OPENAI_API_KEY')))
-    if not os.getenv('OPENAI_API_KEY'): LOG.warning('Uploads paused until OPENAI_API_KEY is configured')
-    busy=False
-    while True:
-        try:
-            updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection']})
             for u in updates:
                 handle(u); offset=u['update_id']+1
                 with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
