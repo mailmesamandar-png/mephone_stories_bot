@@ -3,6 +3,7 @@ import os, json, time, sqlite3, logging, io
 from pathlib import Path
 import requests
 from PIL import Image, ImageOps
+from story_render import recognize, render, StoryInputError
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 LOG = logging.getLogger('mephone-stories')
@@ -107,7 +108,7 @@ def download(file_id):
         for chunk in r.iter_content(65536):
             data.extend(chunk)
             if len(data)>20_000_000: raise ValueError('File too large')
-    return prepare_photo(bytes(data))
+    return bytes(data)
 
 def set_state(job, state, reason=None, story_id=None):
     with DB: DB.execute('UPDATE jobs SET state=?,reason=?,story_id=? WHERE id=?',(state,reason,story_id,job))
@@ -119,6 +120,7 @@ def set_state(job, state, reason=None, story_id=None):
 def process_one():
     job = DB.execute("SELECT j.*,p.file FROM jobs j JOIN photos p ON p.id=j.photo WHERE j.state='pending' AND j.due<=? ORDER BY j.id LIMIT 1",(time.time(),)).fetchone()
     if not job: return False
+    if not os.getenv('OPENAI_API_KEY'): return False
     ident=job['id']; owner=job['owner']
     account=DB.execute('SELECT * FROM accounts WHERE owner=?',(owner,)).fetchone()
     if owner not in OWNERS or not account or not account['enabled'] or not account['stories'] or account['connection']!=job['connection']:
@@ -127,18 +129,28 @@ def process_one():
         live=api('getBusinessConnection',{'business_connection_id':job['connection']})
         if int(live['user']['id'])!=owner or not live.get('is_enabled') or not (live.get('rights') or {}).get('can_manage_stories'):
             set_state(ident,'cancelled','Account permission revoked'); return True
+        username=live['user'].get('username')
+        if not username: raise StoryInputError('Akkauntning ochiq @username manzili yo‘q')
         image=download(job['file'])
+        cache_key='price:'+str(job['photo'])
+        cached=DB.execute('SELECT val FROM meta WHERE key=?',(cache_key,)).fetchone()
+        row=json.loads(cached['val']) if cached else recognize(image)
+        if not cached:
+            with DB: DB.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',(cache_key,json.dumps(row)))
+        video,area=render(image,row,username)
     except ApiError as e:
         if e.code==429 and job['attempts']<4:
             with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+max(1,e.retry_after),ident))
         else: set_state(ident,'failed',f'Preparation API error {e.code}: {e.description}')
         return True
+    except StoryInputError as e:
+        set_state(ident,'failed',str(e)); return True
     except Exception as e:
         set_state(ident,'failed',f'Photo preparation: {type(e).__name__}'); return True
     with DB:
         DB.execute("UPDATE jobs SET state='sending',attempts=attempts+1 WHERE id=? AND state='pending'",(ident,))
     try:
-        story=api('postStory',{'business_connection_id':job['connection'],'active_period':str(PERIOD),'content':json.dumps({'type':'photo','photo':'attach://story_photo'})},files={'story_photo':('story.jpg',image,'image/jpeg')})
+        story=api('postStory',{'business_connection_id':job['connection'],'active_period':str(PERIOD),'content':json.dumps({'type':'video','video':'attach://story_video','duration':10,'cover_frame_timestamp':0,'is_animation':True}),'areas':json.dumps([area])},files={'story_video':('story.mp4',video,'video/mp4')})
         set_state(ident,'published',story_id=story['id'])
         if INTERVAL:
             with DB: DB.execute("UPDATE jobs SET due=MAX(due,?) WHERE owner=? AND state='pending'",(time.time()+INTERVAL,owner))
@@ -171,14 +183,15 @@ def handle(update):
         notify(uid,f'{n} ta navbatdagi story bekor qilindi. Joylangan storylar saqlandi.',True)
     elif m.get('photo') or (m.get('document') or {}).get('mime_type','').startswith('image/'):
         count=enqueue(uid,m)
-        if count: notify(uid,f'Rasm qabul qilindi: {count} ta akkaunt uchun navbatga qo‘shildi.')
+        if count: notify(uid,f'Rasm qabul qilindi: {count} ta akkaunt uchun navbatga qo‘shildi.'+(' Narx aniqlash uchun OPENAI_API_KEY sozlanishi kerak.' if not os.getenv('OPENAI_API_KEY') else ''))
 
 def main():
     if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
     if PERIOD not in (21600,43200,86400,172800): raise SystemExit('Invalid STORY_ACTIVE_PERIOD')
     init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
     row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
-    LOG.info('Stories worker started; operators=%d target owners=%d',len(OPERATORS),len(OWNERS))
+    LOG.info('Stories V2 worker started; operators=%d target owners=%d; vision configured=%s',len(OPERATORS),len(OWNERS),bool(os.getenv('OPENAI_API_KEY')))
+    if not os.getenv('OPENAI_API_KEY'): LOG.warning('Uploads paused until OPENAI_API_KEY is configured')
     busy=False
     while True:
         try:
