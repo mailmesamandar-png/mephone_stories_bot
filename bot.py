@@ -19,8 +19,9 @@ STOP = 'Barcha jarayonlarni to‘xtatish'
 KEYBOARD = {'keyboard': [[{'text': START}], [{'text': STATUS}], [{'text': STOP}]], 'resize_keyboard': True, 'is_persistent': True}
 
 class ApiError(Exception):
-    def __init__(self, code, retry_after=0):
+    def __init__(self, code, retry_after=0, description=''):
         self.code, self.retry_after = code, retry_after
+        self.description = str(description).replace(TOKEN, '[REDACTED]')[:240] if TOKEN else str(description)[:240]
         super().__init__(f'Telegram API error {code}')
 
 def api(method, data=None, files=None):
@@ -32,7 +33,7 @@ def api(method, data=None, files=None):
     try: result = response.json()
     except ValueError: raise ApiError(response.status_code) from None
     if not result.get('ok'):
-        raise ApiError(result.get('error_code', response.status_code), result.get('parameters', {}).get('retry_after', 0))
+        raise ApiError(result.get('error_code', response.status_code), result.get('parameters', {}).get('retry_after', 0), result.get('description',''))
     return result['result']
 
 def notify(uid, message, keyboard=False):
@@ -78,9 +79,10 @@ def enqueue(uid, message):
     if not accounts:
         notify(uid,'Story joylash uchun ruxsat berilgan akkaunt ulanmagan.'); return 0
     with DB:
-        cur = DB.execute('INSERT OR IGNORE INTO photos(uploader,message,file) VALUES (?,?,?)',(uid,message['message_id'],message['photo'][-1]['file_id']))
+        cur = DB.execute('INSERT OR IGNORE INTO photos(uploader,message,file) VALUES (?,?,?)',(uid,message['message_id'],(message['photo'][-1] if message.get('photo') else message['document'])['file_id']))
         if cur.rowcount != 1: return 0
         DB.executemany('INSERT INTO jobs(photo,owner,connection) VALUES (?,?,?)',[(cur.lastrowid,a['owner'],a['connection']) for a in accounts])
+    LOG.info('Photo queued: %s target account(s)',len(accounts))
     return len(accounts)
 
 def prepare_photo(data):
@@ -109,6 +111,10 @@ def download(file_id):
 
 def set_state(job, state, reason=None, story_id=None):
     with DB: DB.execute('UPDATE jobs SET state=?,reason=?,story_id=? WHERE id=?',(state,reason,story_id,job))
+    LOG.info('Story job %s: %s %s',job,state,reason or '')
+    if state in ('failed','uncertain','cancelled') and reason:
+        row=DB.execute('SELECT p.uploader FROM jobs j JOIN photos p ON p.id=j.photo WHERE j.id=?',(job,)).fetchone()
+        if row: notify(row['uploader'],f'Story joylanmadi: {reason}')
 
 def process_one():
     job = DB.execute("SELECT j.*,p.file FROM jobs j JOIN photos p ON p.id=j.photo WHERE j.state='pending' AND j.due<=? ORDER BY j.id LIMIT 1",(time.time(),)).fetchone()
@@ -125,7 +131,7 @@ def process_one():
     except ApiError as e:
         if e.code==429 and job['attempts']<4:
             with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+max(1,e.retry_after),ident))
-        else: set_state(ident,'failed',f'Preparation API error {e.code}')
+        else: set_state(ident,'failed',f'Preparation API error {e.code}: {e.description}')
         return True
     except Exception as e:
         set_state(ident,'failed',f'Photo preparation: {type(e).__name__}'); return True
@@ -139,7 +145,7 @@ def process_one():
     except ApiError as e:
         if e.code==429 and job['attempts']<4:
             with DB: DB.execute("UPDATE jobs SET state='pending',due=? WHERE id=?",(time.time()+max(1,e.retry_after),ident))
-        else: set_state(ident,'uncertain' if e.code>=500 else 'failed',f'Publication API error {e.code}')
+        else: set_state(ident,'uncertain' if e.code>=500 else 'failed',f'Publication API error {e.code}: {e.description}')
     except Exception as e: set_state(ident,'uncertain',f'Upload outcome unknown: {type(e).__name__}')
     return True
 
@@ -157,11 +163,15 @@ def handle(update):
     elif text in ('/status',STATUS):
         count=sum(1 for a in DB.execute('SELECT owner FROM accounts WHERE enabled=1 AND stories=1') if a['owner'] in OWNERS)
         states={r['state']:r['n'] for r in DB.execute('SELECT state,COUNT(*) n FROM jobs GROUP BY state')}
+        last=DB.execute("SELECT state,reason FROM jobs WHERE state IN ('failed','uncertain','cancelled') AND reason IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+        if last: notify(uid,f"Oxirgi xato: {last['reason']}")
         notify(uid,f"Ulangan akkauntlar: {count}/{len(OWNERS)}\nNavbatda: {states.get('pending',0)}\nJoylangan (jami): {states.get('published',0)}\nXato: {states.get('failed',0)}\nTasdiqlanmagan: {states.get('uncertain',0)}\nBekor qilingan: {states.get('cancelled',0)}",True)
     elif text in ('/stopall',STOP):
         with DB: n=DB.execute("UPDATE jobs SET state='cancelled',reason='Operator stop' WHERE state='pending'").rowcount
         notify(uid,f'{n} ta navbatdagi story bekor qilindi. Joylangan storylar saqlandi.',True)
-    elif m.get('photo'): enqueue(uid,m)
+    elif m.get('photo') or (m.get('document') or {}).get('mime_type','').startswith('image/'):
+        count=enqueue(uid,m)
+        if count: notify(uid,f'Rasm qabul qilindi: {count} ta akkaunt uchun navbatga qo‘shildi.')
 
 def main():
     if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
