@@ -144,9 +144,17 @@ def process_one():
             with DB: DB.execute('INSERT OR REPLACE INTO meta VALUES (?,?)',(cache_key,json.dumps(row)))
         video,area=render(image,row,username)
     except ApiError as e:
-        if e.code==429 and job['attempts']<4:
-            with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+max(1,e.retry_after),ident))
+        if (e.code==429 or e.code>=500) and job['attempts']<6:
+            delay=max(5,e.retry_after,min(120,5*(2**job['attempts'])))
+            with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+delay,ident))
         else: set_state(ident,'failed',f'Preparation API error {e.code}: {e.description}')
+        return True
+    except requests.exceptions.RequestException as e:
+        if job['attempts']<6:
+            delay=min(120,5*(2**job['attempts']))
+            with DB: DB.execute('UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?',(time.time()+delay,ident))
+            LOG.warning('Story job %s: temporary preparation network failure; retry in %ss',ident,delay)
+        else: set_state(ident,'failed','Preparation network retries exhausted')
         return True
     except StoryInputError as e:
         set_state(ident,'failed',str(e)); return True
@@ -225,7 +233,17 @@ def handle(update):
 def main():
     if not TOKEN or not OPERATORS: raise SystemExit('Configure TELEGRAM_BOT_TOKEN and ALLOWED_USER_IDS')
     if PERIOD not in (21600,43200,86400,172800): raise SystemExit('Invalid STORY_ACTIVE_PERIOD')
-    init_db(PATH); api('deleteWebhook',{'drop_pending_updates':False})
+    init_db(PATH)
+    startup_delay=2
+    while True:
+        try:
+            api('deleteWebhook',{'drop_pending_updates':False}); break
+        except requests.exceptions.RequestException as exc:
+            LOG.warning('Telegram startup connection unavailable: %s',type(exc).__name__)
+        except ApiError as exc:
+            if exc.code!=429 and exc.code<500: raise
+            startup_delay=max(startup_delay,exc.retry_after)
+        time.sleep(startup_delay); startup_delay=min(60,startup_delay*2)
     row=DB.execute("SELECT val FROM meta WHERE key='offset'").fetchone(); offset=int(row['val']) if row else 0
     LOG.info('Stories V3 worker started; operators=%d target owners=%d; channel trigger=%s',len(OPERATORS),len(OWNERS),bool(SOURCE_CHANNEL))
     if SOURCE_CHANNEL:
@@ -235,15 +253,25 @@ def main():
             LOG.info('Source channel membership: %s',membership.get('status'))
         except Exception as exc: LOG.warning('Source channel membership check: %s',type(exc).__name__)
     busy=False
+    next_poll=0.0
+    poll_delay=2
     while True:
+        if time.monotonic()>=next_poll:
+            try:
+                updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection','channel_post','my_chat_member']})
+                for u in updates:
+                    handle(u); offset=u['update_id']+1
+                    with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
+                poll_delay=2
+                if len(updates)==100: busy=True; continue
+            except Exception as exc:
+                delay=max(poll_delay,exc.retry_after if isinstance(exc,ApiError) else 0)
+                LOG.warning('Telegram polling error: %s; retry in %ss',type(exc).__name__,delay)
+                next_poll=time.monotonic()+delay; poll_delay=min(60,poll_delay*2)
         try:
-            updates=api('getUpdates',{'offset':offset,'timeout':0 if busy else 5,'allowed_updates':['message','business_connection','channel_post','my_chat_member']})
-            for u in updates:
-                handle(u); offset=u['update_id']+1
-                with DB: DB.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)",(str(offset),))
-            if len(updates)==100: busy=True; continue
             busy=process_one()
         except Exception as exc:
-            LOG.warning('Worker error: %s',type(exc).__name__); time.sleep(5)
+            LOG.warning('Story queue error: %s',type(exc).__name__); busy=False; time.sleep(2)
+        if not busy and time.monotonic()<next_poll: time.sleep(min(1,max(0,next_poll-time.monotonic())))
 
 if __name__=='__main__': main()
